@@ -40,6 +40,30 @@ def clean():
             if f.endswith(".spec"):
                 os.remove(os.path.join(search_dir, f))
 
+def _build_onedir(name, contents_dir, extra_args):
+    """Build one exe in onedir mode and flatten its output into DIST_DIR"""
+    staging = os.path.join(BUILD_DIR, "staging")
+    subprocess.check_call([
+        sys.executable, "-m", "PyInstaller",
+        "--onedir",
+        "--windowed",
+        "--noconfirm",
+        "--name", name,
+        "--icon", "NONE",
+        "--contents-directory", contents_dir,
+        "--distpath", staging,
+        "--workpath", BUILD_DIR,
+        "--specpath", ROOT_DIR,
+        *extra_args,
+    ], cwd=ROOT_DIR)
+
+    # PyInstaller writes dist/<name>/{<name>.exe, <contents_dir>/}; move both up
+    os.makedirs(DIST_DIR, exist_ok=True)
+    out_dir = os.path.join(staging, name)
+    for entry in os.listdir(out_dir):
+        shutil.move(os.path.join(out_dir, entry), os.path.join(DIST_DIR, entry))
+    shutil.rmtree(staging)
+
 def build():
     """Build both executables"""
     install_pyinstaller()
@@ -48,36 +72,27 @@ def build():
     notification_wav = os.path.join(ASSETS_DIR, "notification.wav")
     settings_example = os.path.join(ROOT_DIR, "settings.example.txt")
     
+    # Both exes are built in --onedir mode. --onefile unpacks itself into a
+    # %TEMP%\_MEIxxxx folder on every launch and deletes it on exit; when
+    # Windows shuts down while the app is running, that cleanup fails and
+    # PyInstaller shows a "Failed to remove temporary directory" box that
+    # blocks the shutdown. Onedir runs straight from the install folder.
+    # Each exe gets its own contents folder so both can sit side by side.
+
     # Build GUI exe
     print("\n=== Building Settings GUI ===")
-    subprocess.check_call([
-        sys.executable, "-m", "PyInstaller",
-        "--onefile",
-        "--windowed",
-        "--name", "OBS-Ultra-Replay-Buffer",
-        "--icon", "NONE",
-        "--distpath", DIST_DIR,
-        "--workpath", BUILD_DIR,
-        "--specpath", ROOT_DIR,
+    _build_onedir("OBS-Ultra-Replay-Buffer", "_internal_gui", [
         "--add-data", f"{notification_wav};.",
         "--add-data", f"{settings_example};.",
-        os.path.join(SCRIPT_DIR, "settings_gui.py")
-    ], cwd=ROOT_DIR)
-    
+        os.path.join(SCRIPT_DIR, "settings_gui.py"),
+    ])
+
     # Build Service exe
     print("\n=== Building Service ===")
-    subprocess.check_call([
-        sys.executable, "-m", "PyInstaller",
-        "--onefile",
-        "--windowed",
-        "--name", "OBS-Ultra-Replay-Buffer-Service",
-        "--icon", "NONE",
-        "--distpath", DIST_DIR,
-        "--workpath", BUILD_DIR,
-        "--specpath", ROOT_DIR,
+    _build_onedir("OBS-Ultra-Replay-Buffer-Service", "_internal_service", [
         "--add-data", f"{notification_wav};.",
-        os.path.join(SCRIPT_DIR, "service.py")
-    ], cwd=ROOT_DIR)
+        os.path.join(SCRIPT_DIR, "service.py"),
+    ])
     
     # Copy additional files to dist
     print("\n=== Copying additional files ===")
@@ -101,6 +116,9 @@ def build():
     print("\nFiles created:")
     for f in os.listdir(DIST_DIR):
         fpath = os.path.join(DIST_DIR, f)
+        if os.path.isdir(fpath):
+            print(f"  - {f}/")
+            continue
         size = os.path.getsize(fpath)
         if size > 1024*1024:
             print(f"  - {f} ({size / 1024 / 1024:.1f} MB)")

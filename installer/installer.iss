@@ -32,6 +32,8 @@ Name: "startupicon"; Description: "Run on Windows startup"; GroupDescription: "S
 [Files]
 Source: "..\dist\OBS-Ultra-Replay-Buffer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\OBS-Ultra-Replay-Buffer-Service.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\_internal_gui\*"; DestDir: "{app}\_internal_gui"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\_internal_service\*"; DestDir: "{app}\_internal_service"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\notification.wav"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\settings.example.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\README.md"; DestDir: "{app}"; Flags: ignoreversion

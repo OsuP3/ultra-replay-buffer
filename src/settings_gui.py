@@ -1,823 +1,473 @@
 """
-Ultra Replay Buffer - Settings GUI Module
+Ultra Replay Buffer - Settings GUI
 Configure and control the replay buffer service
 """
 
+import os
+import re
+import subprocess
+import sys
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-import os
-import sys
-import subprocess
-import time
-import re
-import ctypes
 
-def run_gui():
-    """Main entry point for the settings GUI"""
-    
-    # -------------------------------
-    # PyInstaller support: determine base paths
-    # -------------------------------
-    if getattr(sys, 'frozen', False):
-        EXE_DIR = os.path.dirname(sys.executable)
-        BUNDLE_DIR = sys._MEIPASS
-        # Service is a separate exe
-        SERVICE_EXE = os.path.join(EXE_DIR, "OBS-Ultra-Replay-Buffer-Service.exe")
-        SERVICE_CMD = [SERVICE_EXE]
+import common
+import obs_profile as op
+import obs_tab
+
+STARTUP_SHORTCUT = os.path.join(
+    os.getenv("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup", "OBS-Ultra-Replay-Buffer.lnk"
+)
+# Settings whose change means a running service must reload
+SERVICE_KEYS = ("savereplaysound", "sound", "popup", "obs_exe_path", "obs_args")
+NO_SCENE = "(None)"
+
+
+# -------------------------------
+# Service process control
+# -------------------------------
+def service_command():
+    if common.FROZEN:
+        return [os.path.join(common.EXE_DIR, common.SERVICE_EXE_NAME)]
+    return [sys.executable, common.SERVICE_SCRIPT]
+
+
+def is_service_running():
+    procs = common.running_processes()
+    if common.SERVICE_EXE_NAME.lower() in procs:
+        return True
+    # Dev mode: service runs under python(w).exe, so match the PID file
+    pid = common.read_pid_file()
+    return pid is not None and (pid in procs.get("python.exe", []) or pid in procs.get("pythonw.exe", []))
+
+
+def start_service():
+    subprocess.Popen(service_command(), creationflags=common.NO_WINDOW)
+
+
+def stop_service():
+    if common.FROZEN:
+        args = ["taskkill", "/F", "/IM", common.SERVICE_EXE_NAME]
     else:
-        EXE_DIR = os.path.dirname(os.path.abspath(__file__))
-        BUNDLE_DIR = EXE_DIR
-        SERVICE_CMD = [sys.executable, os.path.join(EXE_DIR, "service.py")]
-        SERVICE_EXE = None
-
-    # Store settings in AppData
-    APPDATA_DIR = os.path.join(os.getenv("LOCALAPPDATA", os.getenv("TEMP", ".")), "OBS-Ultra-Replay-Buffer")
-    os.makedirs(APPDATA_DIR, exist_ok=True)
-    SETTINGS_FILE = os.path.join(APPDATA_DIR, "settings.txt")
-    TEMP = os.getenv("TEMP") or os.getenv("TMP") or "."
-    REFRESH_FILE = os.path.join(TEMP, "obs_toast.refresh")
-    PID_FILE = os.path.join(TEMP, "obs_toast.pid")
-    LOCK_FILE = os.path.join(TEMP, "obs_toast.lock")
-    FIRST_RUN_FILE = os.path.join(APPDATA_DIR, ".setup_done")
-
-    # Startup shortcut path
-    STARTUP_FOLDER = os.path.join(os.getenv("APPDATA"), r"Microsoft\Windows\Start Menu\Programs\Startup")
-    STARTUP_SHORTCUT = os.path.join(STARTUP_FOLDER, "OBS-Ultra-Replay-Buffer.lnk")
-
-    # -------------------------------
-    # Auto-detection functions
-    # -------------------------------
-    def auto_detect_settings():
-        detected = {}
-        
-        appdata = os.getenv("APPDATA")
-        if not appdata:
-            return detected
-        
-        obs_root = os.path.join(appdata, "obs-studio")
-        if not os.path.exists(obs_root):
-            return detected
-        
-        global_ini = os.path.join(obs_root, "global.ini")
-        profile_name = None
-        
-        if os.path.exists(global_ini):
-            try:
-                with open(global_ini, "r", encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip().startswith("Profile="):
-                            profile_name = line.split("=", 1)[1].strip()
-                            break
-            except:
-                pass
-        
-        if not profile_name:
-            profiles_dir = os.path.join(obs_root, "basic", "profiles")
-            if os.path.exists(profiles_dir):
-                for d in os.listdir(profiles_dir):
-                    if os.path.isdir(os.path.join(profiles_dir, d)):
-                        profile_name = d
-                        break
-        
-        if not profile_name:
-            return detected
-        
-        profile_ini = os.path.join(obs_root, "basic", "profiles", profile_name, "basic.ini")
-        
-        if os.path.exists(profile_ini):
-            try:
-                with open(profile_ini, "r", encoding="utf-8") as f:
-                    content = f.read()
-                
-                match = re.search(r'^RecFilePath=(.+)$', content, re.MULTILINE)
-                if not match:
-                    match = re.search(r'^FilePath=(.+)$', content, re.MULTILINE)
-                
-                if match:
-                    rec_path = match.group(1).strip().strip('"').replace("\\\\", "\\")
-                    if rec_path.endswith("\\"):
-                        rec_path = rec_path[:-1]
-                    detected["savereplaysdirectory"] = rec_path
-                
-                hotkey_match = re.search(r'^ReplayBuffer=(.+)$', content, re.MULTILINE)
-                if hotkey_match:
-                    hotkey_data = hotkey_match.group(1)
-                    parsed = parse_obs_hotkey(hotkey_data)
-                    if parsed:
-                        detected["savereplaykeybind"] = parsed
-            except:
-                pass
-        
-        obs_paths = [
-            r"C:\Program Files\obs-studio\bin\64bit\obs64.exe",
-            r"C:\Program Files (x86)\obs-studio\bin\64bit\obs64.exe",
-        ]
-        for path in obs_paths:
-            if os.path.exists(path):
-                detected["obs_exe_path"] = path
-                break
-        
-        return detected
-
-    def parse_obs_hotkey(hotkey_data):
-        parts = []
-        
-        if re.search(r'shift.*true', hotkey_data, re.IGNORECASE):
-            parts.append("shift")
-        if re.search(r'control.*true', hotkey_data, re.IGNORECASE):
-            parts.append("ctrl")
-        if re.search(r'alt.*true', hotkey_data, re.IGNORECASE):
-            parts.append("alt")
-        
-        key_match = re.search(r'OBS_KEY_(\w+)', hotkey_data)
-        if key_match:
-            key = key_match.group(1).lower()
-            parts.append(key)
-            return "+".join(parts)
-        
-        return None
-
-    def get_obs_scenes():
-        scenes = []
-        
-        appdata = os.getenv("APPDATA")
-        if not appdata:
-            return scenes
-        
-        obs_root = os.path.join(appdata, "obs-studio")
-        scenes_dir = os.path.join(obs_root, "basic", "scenes")
-        
-        if not os.path.exists(scenes_dir):
-            return scenes
-        
-        global_ini = os.path.join(obs_root, "global.ini")
-        scene_collection = None
-        
-        if os.path.exists(global_ini):
-            try:
-                with open(global_ini, "r", encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip().startswith("SceneCollection="):
-                            scene_collection = line.split("=", 1)[1].strip()
-                            break
-            except:
-                pass
-        
-        scene_file = None
-        if scene_collection:
-            scene_file = os.path.join(scenes_dir, f"{scene_collection}.json")
-        
-        if not scene_file or not os.path.exists(scene_file):
-            for f in os.listdir(scenes_dir):
-                if f.endswith(".json"):
-                    scene_file = os.path.join(scenes_dir, f)
-                    break
-        
-        if scene_file and os.path.exists(scene_file):
-            try:
-                import json
-                with open(scene_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                
-                if "sources" in data:
-                    for source in data["sources"]:
-                        if source.get("id") == "scene" or source.get("versioned_id", "").startswith("scene"):
-                            name = source.get("name")
-                            if name:
-                                scenes.append(name)
-            except:
-                pass
-        
-        return scenes
-
-    def get_scene_from_args(args):
-        match = re.search(r'--scene\s+"([^"]+)"', args)
-        if match:
-            return match.group(1)
-        match = re.search(r'--scene\s+(\S+)', args)
-        if match:
-            return match.group(1)
-        return None
-
-    def set_scene_in_args(args, scene):
-        args = re.sub(r'\s*--scene\s+"[^"]+"', '', args)
-        args = re.sub(r'\s*--scene\s+\S+', '', args)
-        args = args.strip()
-        
-        if scene and scene != "(None)":
-            args = f'{args} --scene "{scene}"'
-        
-        return args
-
-    # -------------------------------
-    # Settings functions
-    # -------------------------------
-    def read_settings():
-        settings = {}
-        if os.path.exists(SETTINGS_FILE):
-            with open(SETTINGS_FILE, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if "=" in line:
-                        key, value = line.split("=", 1)
-                        value = value.strip()
-                        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
-                            value = value[1:-1]
-                        settings[key.strip().lower()] = value
-        return settings
-
-    def save_settings(settings_dict):
-        with open(SETTINGS_FILE, "w") as f:
-            for key, value in settings_dict.items():
-                f.write(f'{key}="{value}"\n')
-
-    def is_startup_enabled():
-        return os.path.exists(STARTUP_SHORTCUT)
-
-    def enable_startup():
-        """Create startup shortcut to launch the service"""
+        pid = common.read_pid_file()
+        args = ["taskkill", "/F", "/PID", str(pid)] if pid else None
+    if args:
+        subprocess.run(args, capture_output=True, creationflags=common.NO_WINDOW)
+    # A killed service can't run its own cleanup
+    for path in (common.PID_FILE, common.LOCK_FILE):
         try:
-            if getattr(sys, 'frozen', False):
-                # Launch the service exe directly on startup
-                target_path = os.path.join(EXE_DIR, "OBS-Ultra-Replay-Buffer-Service.exe")
-                arguments = ""
-            else:
-                pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-                if not os.path.exists(pythonw):
-                    pythonw = sys.executable
-                target_path = pythonw
-                arguments = f'"{os.path.join(EXE_DIR, "service.py")}"'
-            
-            # Use PowerShell with shell=True to avoid hangs
-            ps_cmd = f'''$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{STARTUP_SHORTCUT}'); $s.TargetPath = '{target_path}'; $s.Arguments = '{arguments}'; $s.WorkingDirectory = '{EXE_DIR}'; $s.Save()'''
-            os.system(f'powershell -Command "{ps_cmd}"')
-            
-            return os.path.exists(STARTUP_SHORTCUT)
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to enable startup: {e}")
-            return False
+            os.remove(path)
+        except OSError:
+            pass
 
-    def disable_startup():
-        try:
+
+def stop_obs():
+    """Force-kill OBS (safe when it runs with --disable-shutdown-check) and wait up to 2s"""
+    if not common.is_obs_running():
+        return
+    args = ["taskkill", "/F", "/T"]
+    for name in common.OBS_PROCESS_NAMES:
+        args += ["/IM", name]
+    subprocess.run(args, capture_output=True, timeout=5, creationflags=common.NO_WINDOW)
+    for _ in range(10):
+        if not common.is_obs_running():
+            return
+        time.sleep(0.2)
+
+
+# -------------------------------
+# Startup shortcut
+# -------------------------------
+def is_startup_enabled():
+    return os.path.exists(STARTUP_SHORTCUT)
+
+
+def set_startup(enabled):
+    try:
+        if not enabled:
             if os.path.exists(STARTUP_SHORTCUT):
                 os.remove(STARTUP_SHORTCUT)
-            return True
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to disable startup: {e}")
-            return False
-
-    # Windows API constants for process enumeration
-    TH32CS_SNAPPROCESS = 0x00000002
-    
-    class PROCESSENTRY32(ctypes.Structure):
-        _fields_ = [
-            ('dwSize', ctypes.c_ulong),
-            ('cntUsage', ctypes.c_ulong),
-            ('th32ProcessID', ctypes.c_ulong),
-            ('th32DefaultHeapID', ctypes.c_void_p),
-            ('th32ModuleID', ctypes.c_ulong),
-            ('cntThreads', ctypes.c_ulong),
-            ('th32ParentProcessID', ctypes.c_ulong),
-            ('pcPriClassBase', ctypes.c_long),
-            ('dwFlags', ctypes.c_ulong),
-            ('szExeFile', ctypes.c_char * 260),
-        ]
-
-    def get_running_processes():
-        """Get dict of running processes {name: [pids]} using Windows API (very fast)"""
-        processes = {}
-        kernel32 = ctypes.windll.kernel32
-        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if snapshot == -1:
-            return processes
-        
-        pe32 = PROCESSENTRY32()
-        pe32.dwSize = ctypes.sizeof(PROCESSENTRY32)
-        
-        if kernel32.Process32First(snapshot, ctypes.byref(pe32)):
-            while True:
-                try:
-                    name = pe32.szExeFile.decode('utf-8', errors='ignore').lower()
-                    pid = pe32.th32ProcessID
-                    if name not in processes:
-                        processes[name] = []
-                    processes[name].append(pid)
-                except:
-                    pass
-                if not kernel32.Process32Next(snapshot, ctypes.byref(pe32)):
-                    break
-        
-        kernel32.CloseHandle(snapshot)
-        return processes
-
-    def is_script_running():
-        """Check if service is running - by PID file or by process name"""
-        procs = get_running_processes()
-        
-        # Quick check: is any OBS-Ultra-Replay-Buffer-Service.exe running?
-        if "obs-ultra-replay-buffer-service.exe" in procs:
-            return True
-        
-        # Fallback: check PID file (for dev mode with python.exe)
-        if os.path.exists(PID_FILE):
-            try:
-                with open(PID_FILE, "r") as f:
-                    content = f.read().strip()
-                    if content:
-                        pid = int(content)
-                        if pid in procs.get("python.exe", []) or pid in procs.get("pythonw.exe", []):
-                            return True
-                        # Stale PID file
-                        os.remove(PID_FILE)
-            except:
-                pass
-        
-        return False
-
-    def is_obs_running():
-        """Check if OBS is running using Windows API"""
-        procs = get_running_processes()
-        return 'obs64.exe' in procs or 'obs32.exe' in procs
-
-    def start_obs(force=False):
-        settings = read_settings()
-        obs_exe = settings.get("obs_exe_path", r"C:\Program Files\obs-studio\bin\64bit\obs64.exe")
-        obs_args = settings.get("obs_args", "--startreplaybuffer --minimize-to-tray")
-        
-        if not os.path.exists(obs_exe):
-            messagebox.showerror("Error", f"OBS not found at: {obs_exe}")
-            return False
-        
-        if not force and is_obs_running():
-            return True
-        
-        try:
-            subprocess.Popen(f'"{obs_exe}" {obs_args}', shell=True, cwd=os.path.dirname(obs_exe))
-            return True
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to start OBS: {e}")
-            return False
-
-    def stop_obs():
-        """Stop OBS using taskkill /F /T - safe because OBS should be launched with --disable-shutdown-check"""
-        try:
-            # Get OBS PIDs first
-            procs = get_running_processes()
-            obs_pids = procs.get('obs64.exe', []) + procs.get('obs32.exe', [])
-            
-            if not obs_pids:
-                return True  # Already not running
-            
-            # Kill by PID (more reliable than by image name)
-            for pid in obs_pids:
-                subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"], 
-                              capture_output=True, timeout=5)
-            
-            # Verify OBS is dead (wait up to 2 seconds)
-            for _ in range(10):
-                time.sleep(0.2)
-                procs = get_running_processes()
-                if 'obs64.exe' not in procs and 'obs32.exe' not in procs:
-                    return True
-            
-            # Last resort: try by image name
-            subprocess.run(["taskkill", "/IM", "obs64.exe", "/F", "/T"], 
-                          capture_output=True, timeout=5)
-            subprocess.run(["taskkill", "/IM", "obs32.exe", "/F", "/T"], 
-                          capture_output=True, timeout=5)
-            
-            return True
-        except Exception as e:
-            print(f"stop_obs error: {e}")
-            return False
-
-    def refresh_script():
-        try:
-            # Write atomically to avoid partial reads
-            tmp_file = REFRESH_FILE + ".tmp"
-            with open(tmp_file, "w") as f:
-                f.write(f"{time.time()}:{os.getpid()}")
-            # Atomic rename
-            try:
-                os.replace(tmp_file, REFRESH_FILE)
-            except:
-                os.rename(tmp_file, REFRESH_FILE)
-            
-            update_status()
-            save_status_label.config(text="✓ Refreshed!", fg="green")
-            root.after(2000, lambda: save_status_label.config(text=""))
-        except Exception as e:
-            save_status_label.config(text=f"Refresh failed: {e}", fg="red")
-            root.after(3000, lambda: save_status_label.config(text=""))
-
-    def start_script():
-        try:
-            # Don't start OBS here - let the service handle it
-            # The service always starts OBS on launch if configured
-            
-            subprocess.Popen(SERVICE_CMD, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-            
-            # Poll status a few times to catch when service is ready
-            def poll_status(count=0):
-                update_status()
-                if count < 5 and not is_script_running():
-                    root.after(500, lambda: poll_status(count + 1))
-            
-            root.after(500, poll_status)
-            save_status_label.config(text="✓ Started!", fg="green")
-            root.after(2000, lambda: save_status_label.config(text=""))
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to start: {e}")
-
-    def kill_service_processes():
-        """Kill all OBS-Ultra-Replay-Buffer-Service.exe processes"""
-        if getattr(sys, 'frozen', False):
-            # Kill by name
-            os.system('taskkill /F /IM OBS-Ultra-Replay-Buffer-Service.exe >nul 2>&1')
-            time.sleep(0.5)
-            # Kill again to be sure (PyInstaller parent/child)
-            os.system('taskkill /F /IM OBS-Ultra-Replay-Buffer-Service.exe >nul 2>&1')
+            return
+        if common.FROZEN:
+            target, arguments = os.path.join(common.EXE_DIR, common.SERVICE_EXE_NAME), ""
         else:
-            # Dev mode: kill by PID
-            if os.path.exists(PID_FILE):
-                try:
-                    with open(PID_FILE, "r") as f:
-                        pid = f.read().strip()
-                        if pid:
-                            os.system(f'taskkill /F /PID {pid} >nul 2>&1')
-                except:
-                    pass
-        time.sleep(0.3)
-        # Clean up files
-        for f in [PID_FILE, LOCK_FILE]:
-            try:
-                os.remove(f)
-            except:
-                pass
-        return True
+            pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            target = pythonw if os.path.exists(pythonw) else sys.executable
+            arguments = f'"{common.SERVICE_SCRIPT}"'
 
-    def stop_script():
-        kill_service_processes()
-        
-        if include_obs_var.get():
-            stop_obs()
-        
-        root.after(300, update_status)
-        save_status_label.config(text="✓ Stopped!", fg="green")
-        root.after(2000, lambda: save_status_label.config(text=""))
-        update_status()
+        def ps_quote(s):
+            return "'" + s.replace("'", "''") + "'"
 
-    def restart_script():
-        # Kill all service processes
-        kill_service_processes()
-        
-        # Stop OBS if checkbox is checked (service will restart it)
-        if include_obs_var.get():
-            stop_obs()  # This waits for OBS to actually die
-        
-        # Update status to show stopped
-        update_status()
-        
-        def do_restart():
-            """Actual restart after brief delay"""
-            # Just start the service - it will handle OBS
-            subprocess.Popen(SERVICE_CMD, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-            
-            # Poll status until service is running (up to 10 seconds)
-            def poll_status(count=0):
-                update_status()
-                if count < 20 and not is_script_running():
-                    root.after(500, lambda: poll_status(count + 1))
-            
-            root.after(1000, poll_status)  # Wait 1 second before first check
-            msg = "✓ Restarted!"
-            if include_obs_var.get():
-                msg = "✓ Script restarted (OBS will restart)"
-            save_status_label.config(text=msg, fg="green")
-            root.after(2000, lambda: save_status_label.config(text=""))
-        
-        # Small delay to let things settle, then restart
-        root.after(500, do_restart)
+        script = (
+            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut(" + ps_quote(STARTUP_SHORTCUT) + ");"
+            "$s.TargetPath = " + ps_quote(target) + ";"
+            "$s.Arguments = " + ps_quote(arguments) + ";"
+            "$s.WorkingDirectory = " + ps_quote(common.EXE_DIR) + ";"
+            "$s.Save()"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                       capture_output=True, timeout=15, creationflags=common.NO_WINDOW)
+    except Exception as e:
+        messagebox.showerror("Error", f"Failed to change startup setting: {e}")
 
+
+# -------------------------------
+# OBS scene argument
+# -------------------------------
+SCENE_ARG = re.compile(r'\s*--scene\s+(?:"([^"]+)"|(\S+))')
+
+
+def get_scene_from_args(args):
+    match = SCENE_ARG.search(args)
+    return (match.group(1) or match.group(2)) if match else None
+
+
+def set_scene_in_args(args, scene):
+    args = SCENE_ARG.sub("", args).strip()
+    if scene and scene != NO_SCENE:
+        args = f'{args} --scene "{scene}"'
+    return args
+
+
+# -------------------------------
+# GUI
+# -------------------------------
+WINDOW_BG = "#d4d4d4"   # behind everything
+PAGE_BG = "#ececec"     # tab pages and the selected tab
+TAB_IDLE = "#bcbcbc"    # tabs that aren't selected
+TAB_HOVER = "#cdcdcd"
+BORDER = "#9a9a9a"
+
+
+def apply_theme(root):
+    """Gray window with clearly separated tabs. Must run before any widgets are created."""
+    # Plain tk widgets get their colors from the option database: gray outside the tabs, lighter inside
+    for cls in ("Frame", "Label", "Checkbutton"):
+        root.option_add(f"*{cls}.background", WINDOW_BG)
+        root.option_add(f"*TNotebook*{cls}.background", PAGE_BG)
+    root.option_add("*Checkbutton.activeBackground", WINDOW_BG)
+    root.configure(bg=WINDOW_BG)
+
+    # Windows' native ttk theme ignores tab colors, 'clam' honors them
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("TNotebook", background=WINDOW_BG, bordercolor=BORDER, tabmargins=(2, 4, 2, 0))
+    tab_padding = (12, 3)
+    style.configure("TNotebook.Tab", background=TAB_IDLE, bordercolor=BORDER, padding=tab_padding)
+    # clam gives the selected tab its own padding; use the same so both tabs are the same size,
+    # and lift the selected one slightly so it reads as "in front"
+    style.map("TNotebook.Tab",
+              background=[("selected", PAGE_BG), ("active", TAB_HOVER)],
+              padding=[("selected", tab_padding)],
+              expand=[("selected", (1, 2, 1, 0))])
+    # Keep readonly dropdowns white like the text boxes
+    style.map("TCombobox",
+              fieldbackground=[("readonly", "white")],
+              selectbackground=[("readonly", "white")],
+              selectforeground=[("readonly", "black")])
+
+def run_gui():
+    current = common.read_settings()
+
+    root = tk.Tk()
+    root.title("Ultra Replay Buffer")
+    apply_theme(root)
+    root.grid_rowconfigure(1, weight=1)
+    root.grid_columnconfigure(0, weight=1)
+
+    status_after = None
+
+    def flash(text, color="green", ms=2000):
+        nonlocal status_after
+        save_status_label.config(text=text, fg=color)
+        if status_after:
+            root.after_cancel(status_after)
+        status_after = root.after(ms, lambda: save_status_label.config(text=""))
+
+    def set_entry(entry, value):
+        entry.delete(0, tk.END)
+        entry.insert(0, value)
+
+    # ---- status / control ----
     def update_status():
-        if is_script_running():
-            status_label.config(text="● Running", fg="green")
-            start_btn.config(state="disabled")
-            stop_btn.config(state="normal")
-            refresh_btn.config(state="normal")
-        else:
-            status_label.config(text="● Stopped", fg="red")
-            start_btn.config(state="normal")
-            stop_btn.config(state="disabled")
-            refresh_btn.config(state="disabled")
-    
+        running = is_service_running()
+        status_label.config(text="● Running" if running else "● Stopped", fg="green" if running else "red")
+        start_btn.config(state="disabled" if running else "normal")
+        stop_btn.config(state="normal" if running else "disabled")
+        refresh_btn.config(state="normal" if running else "disabled")
+        ws_text, ws_color = op.websocket_status()
+        ws_label.config(text=ws_text, fg=ws_color)
+        return running
+
     def auto_refresh_status():
-        """Periodically refresh status every 3 seconds"""
         update_status()
         root.after(3000, auto_refresh_status)
 
+    def poll_until_running(tries):
+        """Re-check status every 500ms until the service shows up"""
+        if not update_status() and tries > 0:
+            root.after(500, lambda: poll_until_running(tries - 1))
+
+    def on_start():
+        try:
+            start_service()
+        except OSError as e:
+            messagebox.showerror("Error", f"Failed to start: {e}")
+            return
+        root.after(500, lambda: poll_until_running(5))
+        flash("✓ Started!")
+
+    def on_stop():
+        stop_service()
+        if include_obs_var.get():
+            stop_obs()
+        update_status()
+        flash("✓ Stopped!")
+
+    def on_restart():
+        stop_service()
+        if include_obs_var.get():
+            stop_obs()  # the service starts OBS again
+        update_status()
+
+        def do_restart():
+            start_service()
+            root.after(1000, lambda: poll_until_running(20))
+            flash("✓ Script restarted (OBS will restart)" if include_obs_var.get() else "✓ Restarted!")
+
+        root.after(500, do_restart)
+
+    def on_refresh():
+        try:
+            common.request_refresh()
+        except OSError as e:
+            flash(f"Refresh failed: {e}", "red", 3000)
+            return
+        update_status()
+        flash("✓ Refreshed!")
+
+    # ---- settings ----
+    def wait_for_obs_closed(what):
+        """OBS holds its settings in memory and would overwrite our changes, so it must be closed"""
+        while common.is_obs_running():
+            if not messagebox.askretrycancel(
+                    "Auto-Setup",
+                    f"{what} turned off in OBS.\n\n"
+                    "Please close OBS so Auto-Setup can turn it on, then press Retry."):
+                return False
+        return True
+
     def run_auto_setup():
-        detected = auto_detect_settings()
-        
-        if not detected:
-            messagebox.showwarning("Auto-Setup", "Could not auto-detect OBS settings.\nPlease configure manually.")
-            return False
-        
-        changes = []
-        
-        if "savereplaysdirectory" in detected:
-            savereplaysdirectory_entry.delete(0, tk.END)
-            savereplaysdirectory_entry.insert(0, detected["savereplaysdirectory"])
-            changes.append(f"Replay Directory: {detected['savereplaysdirectory']}")
-        
-        if "savereplaykeybind" in detected:
-            savereplaykeybind_entry.delete(0, tk.END)
-            savereplaykeybind_entry.insert(0, detected["savereplaykeybind"])
-            changes.append(f"Hotkey: {detected['savereplaykeybind']}")
-        
-        if "obs_exe_path" in detected:
-            obs_exe_path_entry.delete(0, tk.END)
-            obs_exe_path_entry.insert(0, detected["obs_exe_path"])
-            changes.append(f"OBS Path: {detected['obs_exe_path']}")
-        
-        if changes:
-            save_status_label.config(text="✓ Auto-detected: " + ", ".join(changes[:2]), fg="green")
-            root.after(4000, lambda: save_status_label.config(text=""))
-            return True
+        lines, all_ok = [], True
+
+        obs_exe = op.detect_obs_exe()
+        if obs_exe:
+            set_entry(obs_exe_path_entry, obs_exe)
+            lines.append(f"OBS: found at {obs_exe}")
         else:
-            messagebox.showwarning("Auto-Setup", "No settings could be auto-detected.")
-            return False
+            all_ok = False
+            lines.append("OBS: not found, please set the path manually.")
+
+        # Work out what needs changing before asking the user to close OBS (once)
+        profile_ini = op.current_profile_ini()
+        try:
+            rb_needed = bool(profile_ini) and not op.is_replay_buffer_enabled(profile_ini)
+        except OSError:
+            rb_needed = False
+            profile_ini = None
+        ws_needed = not op.is_websocket_ready()
+
+        if not profile_ini:
+            all_ok = False
+            lines.append("Replay buffer: could not find your OBS profile. "
+                         "Turn it on in OBS: Settings > Output > Replay Buffer.")
+        elif not rb_needed:
+            lines.append("Replay buffer: already on.")
+        if not ws_needed:
+            lines.append("WebSocket: already on.")
+
+        if rb_needed or ws_needed:
+            what = " and ".join(name for name, needed in
+                                (("The replay buffer", rb_needed), ("the WebSocket server", ws_needed)) if needed)
+            what += " are" if rb_needed and ws_needed else " is"
+            if not wait_for_obs_closed(what):
+                all_ok = False
+                lines.append(f"{what[0].upper() + what[1:]} still off because OBS was open. "
+                             "Run Auto-Setup again after closing OBS.")
+            else:
+                for needed, action, label in ((rb_needed, lambda: op.enable_replay_buffer(profile_ini), "Replay buffer"),
+                                              (ws_needed, enable_websocket, "WebSocket")):
+                    if not needed:
+                        continue
+                    try:
+                        action()
+                        lines.append(f"{label}: turned on (old settings backed up).")
+                    except OSError as e:
+                        all_ok = False
+                        lines.append(f"{label}: could not change OBS settings ({e}).")
+
+        update_status()
+        reload_obs_tab()
+        if all_ok:
+            flash("✓ OBS is set up", ms=4000)
+        else:
+            messagebox.showinfo("Auto-Setup", "\n\n".join(lines))
 
     def check_first_run():
-        if not os.path.exists(SETTINGS_FILE) or not os.path.exists(FIRST_RUN_FILE):
-            result = messagebox.askyesno(
-                "First Time Setup",
-                "Would you like to auto-detect settings from OBS?\n\n"
-                "This will try to find:\n"
-                "• Your replay buffer save directory\n"
-                "• Your replay buffer hotkey\n"
-                "• OBS installation path\n\n"
-                "You can also run this later from the 'Auto-Setup' button."
-            )
-            
-            try:
-                with open(FIRST_RUN_FILE, "w") as f:
-                    f.write("1")
-            except:
-                pass
-            
-            if result:
-                root.after(100, run_auto_setup)
+        if os.path.exists(common.SETTINGS_FILE) and os.path.exists(common.FIRST_RUN_FILE):
+            return
+        wants_setup = messagebox.askyesno(
+            "First Time Setup",
+            "Would you like to auto-detect your OBS setup?\n\n"
+            "This will find your OBS installation and turn on\n"
+            "OBS's replay buffer and WebSocket server if they're off.\n\n"
+            "You can also run this later from the 'Auto-Setup' button."
+        )
+        try:
+            os.makedirs(common.APPDATA_DIR, exist_ok=True)
+            with open(common.FIRST_RUN_FILE, "w") as f:
+                f.write("1")
+        except OSError:
+            pass
+        if wants_setup:
+            root.after(100, run_auto_setup)
 
-    def save_and_refresh():
-        script_settings_keys = ["savereplaysound", "savereplaykeybind", "sound", "popup", 
-                                "check_time", "savereplaysdirectory", "obs_exe_path", "obs_args"]
-        
-        old_settings = read_settings()
-        
-        obs_args = obs_args_entry.get()
-        selected_scene = scene_combo.get()
-        obs_args = set_scene_in_args(obs_args, selected_scene)
-        
-        new_settings = {
+    def on_save():
+        old = common.read_settings()
+        obs_args = set_scene_in_args(obs_args_entry.get(), scene_combo.get())
+        set_entry(obs_args_entry, obs_args)
+        new = {
             "savereplaysound": savereplaysound_entry.get(),
-            "savereplaykeybind": savereplaykeybind_entry.get(),
             "sound": sound_combo.get(),
             "popup": popup_combo.get(),
-            "check_time": check_time_entry.get(),
-            "savereplaysdirectory": savereplaysdirectory_entry.get(),
             "obs_exe_path": obs_exe_path_entry.get(),
             "obs_args": obs_args,
             "include_obs": "yes" if include_obs_var.get() else "no",
         }
-        
-        obs_args_entry.delete(0, tk.END)
-        obs_args_entry.insert(0, obs_args)
-        
-        script_settings_changed = any(
-            old_settings.get(key) != new_settings.get(key) 
-            for key in script_settings_keys
-        )
-        
-        save_settings(new_settings)
-        
-        startup_enabled = is_startup_enabled()
-        if startup_var.get() and not startup_enabled:
-            enable_startup()
-        elif not startup_var.get() and startup_enabled:
-            disable_startup()
-        
-        if is_script_running() and script_settings_changed:
-            refresh_script()
-        
-        save_status_label.config(text="✓ Saved!", fg="green")
-        root.after(2000, lambda: save_status_label.config(text=""))
+        common.save_settings(new)
 
-    # Helper functions
+        if startup_var.get() != is_startup_enabled():
+            set_startup(startup_var.get())
+
+        if any(old[k] != new[k] for k in SERVICE_KEYS) and is_service_running():
+            on_refresh()
+        flash("✓ Saved!")
+
+    def refresh_scenes():
+        scenes = op.get_obs_scenes()
+        scene_combo["values"] = [NO_SCENE] + scenes
+        flash(f"✓ Found {len(scenes)} scenes")
+
     def browse_file(entry, filetypes):
         filename = filedialog.askopenfilename(filetypes=filetypes)
         if filename:
-            entry.delete(0, tk.END)
-            entry.insert(0, filename)
+            set_entry(entry, filename)
 
-    def browse_folder(entry):
-        folder = filedialog.askdirectory()
-        if folder:
-            entry.delete(0, tk.END)
-            entry.insert(0, folder)
-
-    def capture_keybind(event, entry):
-        keys = []
-        if event.state & 0x4:  # Control
-            keys.append("ctrl")
-        if event.state & 0x1:  # Shift
-            keys.append("shift")
-        if event.state & 0x20000:  # Alt on Windows
-            keys.append("alt")
-        
-        key = event.keysym.lower()
-        if key not in ('control_l', 'control_r', 'shift_l', 'shift_r', 'alt_l', 'alt_r'):
-            keys.append(key)
-            entry.delete(0, tk.END)
-            entry.insert(0, "+".join(keys))
-        return "break"
-
-    # Load existing settings
-    current_settings = read_settings()
-
-    # Create window
-    root = tk.Tk()
-    root.title("Ultra Replay Buffer")
-    root.geometry("800x380")
-    root.resizable(True, True)
-
-    root.grid_rowconfigure(1, weight=1)
-    root.grid_columnconfigure(0, weight=1)
-
-    # Header
+    # ---- header ----
     header_frame = tk.Frame(root)
     header_frame.grid(row=0, column=0, columnspan=2, pady=(10, 5), sticky="ew")
     header_frame.grid_columnconfigure(0, weight=1)
+    tk.Label(header_frame, text="Settings", font=("Arial", 14, "bold")).grid(row=0, column=0, pady=(0, 5))
 
-    title_label = tk.Label(header_frame, text="Settings", font=("Arial", 14, "bold"))
-    title_label.grid(row=0, column=0, pady=(0, 5))
-
-    # Control buttons
     control_frame = tk.Frame(header_frame)
     control_frame.grid(row=1, column=0)
-
     status_label = tk.Label(control_frame, text="● Checking...", fg="gray")
     status_label.grid(row=0, column=0, padx=5)
+    start_btn = tk.Button(control_frame, text="Start", command=on_start, width=8)
+    stop_btn = tk.Button(control_frame, text="Stop", command=on_stop, width=8)
+    restart_btn = tk.Button(control_frame, text="Restart", command=on_restart, width=8)
+    refresh_btn = tk.Button(control_frame, text="Refresh", command=on_refresh, width=8)
+    for col, btn in enumerate((start_btn, stop_btn, restart_btn, refresh_btn), start=1):
+        btn.grid(row=0, column=col, padx=2)
 
-    start_btn = tk.Button(control_frame, text="Start", command=start_script, width=8)
-    start_btn.grid(row=0, column=1, padx=2)
-
-    stop_btn = tk.Button(control_frame, text="Stop", command=stop_script, width=8)
-    stop_btn.grid(row=0, column=2, padx=2)
-
-    restart_btn = tk.Button(control_frame, text="Restart", command=restart_script, width=8)
-    restart_btn.grid(row=0, column=3, padx=2)
-
-    refresh_btn = tk.Button(control_frame, text="Refresh", command=refresh_script, width=8)
-    refresh_btn.grid(row=0, column=4, padx=2)
-
-    include_obs_var = tk.BooleanVar(value=current_settings.get("include_obs", "no").lower() == "yes")
-    include_obs_check = tk.Checkbutton(control_frame, text="Include OBS", variable=include_obs_var)
-    include_obs_check.grid(row=0, column=5, padx=(10, 5))
-
+    include_obs_var = tk.BooleanVar(value=current["include_obs"].lower() == "yes")
+    tk.Checkbutton(control_frame, text="Include OBS", variable=include_obs_var).grid(row=0, column=5, padx=(10, 5))
     startup_var = tk.BooleanVar(value=is_startup_enabled())
-    startup_check = tk.Checkbutton(control_frame, text="Run on Startup", variable=startup_var)
-    startup_check.grid(row=0, column=6, padx=(5, 5))
+    tk.Checkbutton(control_frame, text="Run on Startup", variable=startup_var).grid(row=0, column=6, padx=5)
+    ws_label = tk.Label(header_frame, text="", fg="gray")
+    ws_label.grid(row=2, column=0, pady=(4, 0))
 
-    # Settings frame
-    frame = tk.Frame(root)
-    frame.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=10)
+    # ---- tabs ----
+    notebook = ttk.Notebook(root)
+    notebook.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=10)
+    frame = tk.Frame(notebook, padx=8, pady=8)       # this app's settings
     frame.grid_columnconfigure(1, weight=1)
+    obs_page = tk.Frame(notebook, padx=8, pady=8)    # OBS's own replay buffer settings
+    notebook.add(frame, text="App Settings")
+    notebook.add(obs_page, text="OBS Replay Buffer")
 
-    row = 0
+    def add_row(label, widget_factory):
+        """Add a labelled row; widget_factory(parent) builds the right-hand side"""
+        row = frame.grid_size()[1]
+        tk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        cell = tk.Frame(frame)
+        cell.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
+        cell.grid_columnconfigure(0, weight=1)
+        return widget_factory(cell)
 
-    # Save Replay Sound
-    tk.Label(frame, text="Save Replay Sound:").grid(row=row, column=0, sticky="w", pady=2)
-    sound_frame = tk.Frame(frame)
-    sound_frame.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    sound_frame.grid_columnconfigure(0, weight=1)
-    savereplaysound_entry = tk.Entry(sound_frame)
-    savereplaysound_entry.insert(0, current_settings.get("savereplaysound", "notification.wav"))
-    savereplaysound_entry.grid(row=0, column=0, sticky="ew")
-    tk.Button(sound_frame, text="Browse...", command=lambda: browse_file(savereplaysound_entry, [("Audio Files", "*.wav *.mp3 *.ogg"), ("All Files", "*.*")])).grid(row=0, column=1, padx=(5, 0))
-    row += 1
+    def entry_row(label, key, extra=None):
+        def build(cell):
+            entry = tk.Entry(cell)
+            entry.insert(0, current[key])
+            entry.grid(row=0, column=0, sticky="ew")
+            if extra:
+                extra(cell, entry).grid(row=0, column=1, padx=(5, 0))
+            return entry
+        return add_row(label, build)
 
-    # Save Replay Keybind
-    tk.Label(frame, text="Save Replay Keybind:").grid(row=row, column=0, sticky="w", pady=2)
-    keybind_frame = tk.Frame(frame)
-    keybind_frame.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    keybind_frame.grid_columnconfigure(0, weight=1)
-    savereplaykeybind_entry = tk.Entry(keybind_frame)
-    savereplaykeybind_entry.insert(0, current_settings.get("savereplaykeybind", "ctrl+shift+s"))
-    savereplaykeybind_entry.grid(row=0, column=0, sticky="ew")
-    savereplaykeybind_entry.bind("<Key>", lambda e: capture_keybind(e, savereplaykeybind_entry))
-    tk.Label(keybind_frame, text="(Press keys)", fg="gray").grid(row=0, column=1, padx=(5, 0))
-    row += 1
+    def combo_row(label, key, values):
+        def build(cell):
+            combo = ttk.Combobox(cell, values=values, state="readonly")
+            combo.set(current[key])
+            combo.grid(row=0, column=0, sticky="ew")
+            return combo
+        return add_row(label, build)
 
-    # Sound
-    tk.Label(frame, text="Sound:").grid(row=row, column=0, sticky="w", pady=2)
-    sound_combo = ttk.Combobox(frame, values=["yes", "no"], state='readonly')
-    sound_combo.set(current_settings.get("sound", "no"))
-    sound_combo.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    row += 1
+    audio_types = [("Audio Files", "*.wav *.mp3 *.ogg"), ("All Files", "*.*")]
+    exe_types = [("Executable", "*.exe"), ("All Files", "*.*")]
 
-    # Popup
-    tk.Label(frame, text="Popup:").grid(row=row, column=0, sticky="w", pady=2)
-    popup_combo = ttk.Combobox(frame, values=["yes", "no"], state='readonly')
-    popup_combo.set(current_settings.get("popup", "yes"))
-    popup_combo.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    row += 1
+    savereplaysound_entry = entry_row("Save Replay Sound:", "savereplaysound", lambda cell, e: tk.Button(
+        cell, text="Browse...", command=lambda: browse_file(e, audio_types)))
+    sound_combo = combo_row("Sound:", "sound", ["yes", "no"])
+    popup_combo = combo_row("Popup:", "popup", ["yes", "no"])
+    obs_exe_path_entry = entry_row("OBS Exe Path:", "obs_exe_path", lambda cell, e: tk.Button(
+        cell, text="Browse...", command=lambda: browse_file(e, exe_types)))
+    obs_args_entry = entry_row("OBS Args:", "obs_args")
 
-    # Check Time
-    tk.Label(frame, text="Check Time (seconds):").grid(row=row, column=0, sticky="w", pady=2)
-    check_time_entry = tk.Entry(frame)
-    check_time_entry.insert(0, current_settings.get("check_time", "30"))
-    check_time_entry.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    row += 1
+    obs_scenes = op.get_obs_scenes()
+    current_scene = get_scene_from_args(current["obs_args"])
 
-    # Save Replays Directory
-    tk.Label(frame, text="Save Replays Directory:").grid(row=row, column=0, sticky="w", pady=2)
-    dir_frame = tk.Frame(frame)
-    dir_frame.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    dir_frame.grid_columnconfigure(0, weight=1)
-    savereplaysdirectory_entry = tk.Entry(dir_frame)
-    savereplaysdirectory_entry.insert(0, current_settings.get("savereplaysdirectory", r"D:\Users\<YOUR USERNAME>\Videos\OBS"))
-    savereplaysdirectory_entry.grid(row=0, column=0, sticky="ew")
-    tk.Button(dir_frame, text="Browse...", command=lambda: browse_folder(savereplaysdirectory_entry)).grid(row=0, column=1, padx=(5, 0))
-    row += 1
+    def build_scene(cell):
+        combo = ttk.Combobox(cell, values=[NO_SCENE] + obs_scenes, state="readonly")
+        combo.set(current_scene if current_scene in obs_scenes else NO_SCENE)
+        combo.grid(row=0, column=0, sticky="ew")
+        tk.Button(cell, text="Refresh", command=refresh_scenes, width=8).grid(row=0, column=1, padx=(5, 0))
+        return combo
 
-    # OBS Exe Path
-    tk.Label(frame, text="OBS Exe Path:").grid(row=row, column=0, sticky="w", pady=2)
-    obs_frame = tk.Frame(frame)
-    obs_frame.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    obs_frame.grid_columnconfigure(0, weight=1)
-    obs_exe_path_entry = tk.Entry(obs_frame)
-    obs_exe_path_entry.insert(0, current_settings.get("obs_exe_path", r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"))
-    obs_exe_path_entry.grid(row=0, column=0, sticky="ew")
-    tk.Button(obs_frame, text="Browse...", command=lambda: browse_file(obs_exe_path_entry, [("Executable", "*.exe"), ("All Files", "*.*")])).grid(row=0, column=1, padx=(5, 0))
-    row += 1
+    scene_combo = add_row("Start Scene:", build_scene)
+    tk.Button(frame, text="Save Settings", command=on_save, width=15).grid(
+        row=frame.grid_size()[1], column=0, columnspan=2, pady=(12, 0))
 
-    # OBS Args
-    tk.Label(frame, text="OBS Args:").grid(row=row, column=0, sticky="w", pady=2)
-    obs_args_entry = tk.Entry(frame)
-    obs_args_entry.insert(0, current_settings.get("obs_args", "--disable-crash-handler --disable-shutdown-check --startreplaybuffer --minimize-to-tray"))
-    obs_args_entry.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    row += 1
+    reload_obs_tab = obs_tab.build_obs_tab(obs_page, lambda *a, **k: flash(*a, **k))
 
-    # OBS Scene selector
-    tk.Label(frame, text="Start Scene:").grid(row=row, column=0, sticky="w", pady=2)
-    scene_frame = tk.Frame(frame)
-    scene_frame.grid(row=row, column=1, sticky="ew", pady=2, padx=(5, 0))
-    scene_frame.grid_columnconfigure(0, weight=1)
-
-    obs_scenes = get_obs_scenes()
-    current_scene = get_scene_from_args(current_settings.get("obs_args", ""))
-    scene_choices = ["(None)"] + obs_scenes
-
-    scene_combo = ttk.Combobox(scene_frame, values=scene_choices, state='readonly')
-    if current_scene and current_scene in obs_scenes:
-        scene_combo.set(current_scene)
-    else:
-        scene_combo.set("(None)")
-    scene_combo.grid(row=0, column=0, sticky="ew")
-
-    def refresh_scenes():
-        scenes = get_obs_scenes()
-        scene_choices = ["(None)"] + scenes
-        scene_combo['values'] = scene_choices
-        save_status_label.config(text=f"✓ Found {len(scenes)} scenes", fg="green")
-        root.after(2000, lambda: save_status_label.config(text=""))
-
-    tk.Button(scene_frame, text="Refresh", command=refresh_scenes, width=8).grid(row=0, column=1, padx=(5, 0))
-    row += 1
-
-    # Buttons
+    # ---- bottom buttons ----
     button_frame = tk.Frame(root)
-    button_frame.grid(row=2, column=0, columnspan=2, pady=(10, 10))
-
+    button_frame.grid(row=2, column=0, columnspan=2, pady=10)
     save_status_label = tk.Label(button_frame, text="", fg="green")
     save_status_label.pack()
-
     buttons_row = tk.Frame(button_frame)
     buttons_row.pack()
+    tk.Button(buttons_row, text="Auto-Setup", command=run_auto_setup, width=12).pack(side=tk.LEFT, padx=5)
 
-    auto_setup_btn = tk.Button(buttons_row, text="Auto-Setup", command=run_auto_setup, width=12)
-    auto_setup_btn.pack(side=tk.LEFT, padx=5)
+    # Size the window to fit the tallest tab (works at any Windows display scaling)
+    root.update_idletasks()
+    root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
+    root.geometry(f"{max(800, root.winfo_reqwidth())}x{root.winfo_reqheight()}")
 
-    save_btn = tk.Button(buttons_row, text="Save Settings", command=save_and_refresh, width=15)
-    save_btn.pack(side=tk.LEFT, padx=5)
-
-    # Initialize
     root.after(200, check_first_run)
-    root.after(100, update_status)
-    root.after(3000, auto_refresh_status)  # Start periodic status refresh
-
+    root.after(100, auto_refresh_status)
     root.mainloop()
+
 
 if __name__ == "__main__":
     run_gui()
