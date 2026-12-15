@@ -2,6 +2,7 @@
 Shared paths, settings and process helpers for the GUI and the service.
 """
 
+import contextlib
 import ctypes
 import os
 import subprocess
@@ -158,6 +159,104 @@ def read_pid_file():
         return None
 
 
+_kernel32.SetDllDirectoryW.argtypes = (wintypes.LPCWSTR,)
+
+
+@contextlib.contextmanager
+def normal_dll_search():
+    """PyInstaller points the DLL search path at our bundle, and programs we start inherit it.
+    Without resetting it, OBS (or the video player opened from a toast) would load our copies
+    of DLLs such as VCRUNTIME140.dll instead of its own."""
+    if not FROZEN:
+        yield
+        return
+    _kernel32.SetDllDirectoryW(None)
+    try:
+        yield
+    finally:
+        _kernel32.SetDllDirectoryW(BUNDLE_DIR)
+
+
 def launch_obs(exe, args):
     """Start OBS with its own folder as working directory (OBS needs this)"""
-    subprocess.Popen(f'"{exe}" {args}', cwd=os.path.dirname(exe))
+    with normal_dll_search():
+        subprocess.Popen(f'"{exe}" {args}', cwd=os.path.dirname(exe))
+
+
+def open_file(path):
+    """Open a file with its default program"""
+    with normal_dll_search():
+        os.startfile(path)
+
+
+# -------------------------------
+# OBS window
+# -------------------------------
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_user32.EnumWindows.argtypes = (_WNDENUMPROC, wintypes.LPARAM)
+_user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+_user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+_user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+_user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+_user32.IsIconic.argtypes = (wintypes.HWND,)
+_user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+_user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+_user32.AllowSetForegroundWindow.argtypes = (wintypes.DWORD,)
+_user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_SW_RESTORE = 9
+# Qt (which OBS uses) gives each tray icon a hidden window of this class and sends it
+# WM_APP + 101 for tray events; NIN_SELECT is a left click on the icon. Qt puts its
+# version in front of the class name (e.g. "Qt683TrayIconMessageWindowClass" for Qt 6.8.3).
+_QT_TRAY_CLASS_SUFFIX = "TrayIconMessageWindowClass"
+_QT_TRAY_MESSAGE = 0x8000 + 101
+_NIN_SELECT = 0x0400
+
+
+def _find_obs_windows():
+    """(main_hwnd or None, tray_hwnd or None, obs pid or None)"""
+    procs = running_processes()
+    pids = {pid for name in OBS_PROCESS_NAMES for pid in procs.get(name, [])}
+    found = {"main": None, "tray": None, "pid": None}
+    text = ctypes.create_unicode_buffer(512)
+
+    def check(hwnd, _):
+        pid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in pids:
+            found["pid"] = pid.value
+            _user32.GetClassNameW(hwnd, text, 512)
+            if text.value.endswith(_QT_TRAY_CLASS_SUFFIX):
+                found["tray"] = found["tray"] or hwnd
+            else:
+                _user32.GetWindowTextW(hwnd, text, 512)
+                # Main window title looks like "OBS 31.1.2 - Profile: X - Scenes: Y"
+                if text.value.startswith("OBS ") and "Profile:" in text.value:
+                    found["main"] = found["main"] or hwnd
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(check), 0)
+    return found["main"], found["tray"], found["pid"]
+
+
+def show_obs_window():
+    """Bring OBS's main window to the front, also from the tray. Returns True on success.
+    A hidden OBS window must be shown by OBS itself (via its tray icon): forcing it visible
+    from outside leaves OBS thinking it's hidden, and it never paints (a blank white window)."""
+    main, tray, pid = _find_obs_windows()
+    if main and _user32.IsWindowVisible(main):
+        if _user32.IsIconic(main):
+            _user32.ShowWindow(main, _SW_RESTORE)
+        _user32.SetForegroundWindow(main)
+        return True
+    if not tray:
+        return False
+    _user32.AllowSetForegroundWindow(pid)  # let OBS take focus when it shows itself
+    _user32.PostMessageW(tray, _QT_TRAY_MESSAGE, 0, _NIN_SELECT)
+    for _ in range(20):  # wait up to 2s for OBS to show the window
+        time.sleep(0.1)
+        main, _, _ = _find_obs_windows()
+        if main and _user32.IsWindowVisible(main):
+            _user32.SetForegroundWindow(main)
+            return True
+    return False

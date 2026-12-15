@@ -7,12 +7,15 @@ settings.txt
 
 # Python
 venv/
+.venv/
 __pycache__/
 *.pyc
 
 # PyInstaller build artifacts
 dist/
 build/
+dist.old-*/
+build.old-*/
 *.spec
 
 installer_output/

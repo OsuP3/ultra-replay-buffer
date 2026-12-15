@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -192,8 +193,7 @@ def run_gui():
     def update_status():
         running = is_service_running()
         status_label.config(text="● Running" if running else "● Stopped", fg="green" if running else "red")
-        start_btn.config(state="disabled" if running else "normal")
-        stop_btn.config(state="normal" if running else "disabled")
+        toggle_btn.config(text="Stop" if running else "Start", state="normal")
         refresh_btn.config(state="normal" if running else "disabled")
         ws_text, ws_color = op.websocket_status()
         ws_label.config(text=ws_text, fg=ws_color)
@@ -214,6 +214,7 @@ def run_gui():
         except OSError as e:
             messagebox.showerror("Error", f"Failed to start: {e}")
             return
+        toggle_btn.config(text="Starting...", state="disabled")  # until the status check sees it
         root.after(500, lambda: poll_until_running(5))
         flash("✓ Started!")
 
@@ -313,6 +314,84 @@ def run_gui():
         else:
             messagebox.showinfo("Auto-Setup", "\n\n".join(lines))
 
+        if op.is_websocket_ready() and op.REPLAY_SCENE not in op.get_obs_scenes() and messagebox.askyesno(
+                "Auto-Setup",
+                f"Add a '{op.REPLAY_SCENE}' scene to OBS?\n\n"
+                "It records whatever game you have fullscreen (Game Capture), and your screen "
+                "when no game is open (Display Capture). It switches by itself.\n\n"
+                "OBS will be started if it isn't running."):
+            add_replay_scene()
+
+    def open_obs():
+        if common.is_obs_running():
+            if common.show_obs_window():
+                return
+            flash("Couldn't bring up OBS - open it from its tray icon", "red", 4000)
+            return
+        exe = obs_exe_path_entry.get()
+        if not os.path.exists(exe):
+            messagebox.showerror("Open OBS", f"OBS wasn't found at:\n{exe}\n\nSet the OBS Exe Path in App Settings.")
+            return
+        # Opened on purpose, so don't hide it in the tray
+        args = re.sub(r"\s*--minimize-to-tray\b", "", obs_args_entry.get()).strip()
+        try:
+            common.launch_obs(exe, args)
+        except OSError as e:
+            messagebox.showerror("Open OBS", f"Could not start OBS: {e}")
+            return
+        flash("✓ Starting OBS...")
+
+    # ---- replay scene ----
+    scene_job = {"thread": None, "result": None}
+
+    def add_replay_scene():
+        """Create the replay scene in OBS (starting OBS first if needed) without freezing the window"""
+        if scene_job["thread"] and scene_job["thread"].is_alive():
+            return
+        exe, args = obs_exe_path_entry.get(), obs_args_entry.get()
+
+        def work():
+            try:
+                if not common.is_obs_running():
+                    if not os.path.exists(exe):
+                        raise RuntimeError(f"OBS isn't running and wasn't found at {exe}")
+                    common.launch_obs(exe, args)
+                deadline = time.monotonic() + 45  # OBS can take a while to start
+                while True:
+                    try:
+                        scene_job["result"] = ("ok", op.create_replay_scene())
+                        return
+                    except ConnectionError:
+                        if time.monotonic() > deadline:
+                            raise
+                        time.sleep(1)
+            except Exception as e:
+                scene_job["result"] = ("error", e)
+
+        scene_job["result"] = None
+        scene_job["thread"] = threading.Thread(target=work, daemon=True)
+        scene_job["thread"].start()
+        flash("Adding replay scene to OBS...", "gray", 60000)
+        root.after(300, wait_for_scene_job)
+
+    def wait_for_scene_job():
+        if scene_job["result"] is None:
+            root.after(300, wait_for_scene_job)
+            return
+        status, value = scene_job["result"]
+        if status == "error":
+            flash("")
+            messagebox.showerror(
+                "Replay Scene",
+                f"Could not add the scene: {value}\n\n"
+                "Make sure OBS's WebSocket server is on (Auto-Setup can do it), then try again.")
+            return
+        # Make it the scene OBS starts on too
+        scene_combo["values"] = [NO_SCENE] + sorted(set(op.get_obs_scenes()) | {op.REPLAY_SCENE})
+        scene_combo.set(op.REPLAY_SCENE)
+        on_save()
+        flash(f"✓ '{op.REPLAY_SCENE}' {'added and ' if value else ''}selected in OBS", ms=4000)
+
     def check_first_run():
         if os.path.exists(common.SETTINGS_FILE) and os.path.exists(common.FIRST_RUN_FILE):
             return
@@ -373,11 +452,12 @@ def run_gui():
     control_frame.grid(row=1, column=0)
     status_label = tk.Label(control_frame, text="● Checking...", fg="gray")
     status_label.grid(row=0, column=0, padx=5)
-    start_btn = tk.Button(control_frame, text="Start", command=on_start, width=8)
-    stop_btn = tk.Button(control_frame, text="Stop", command=on_stop, width=8)
+    # One button that starts or stops depending on whether the service is running
+    toggle_btn = tk.Button(control_frame, text="Start", width=8,
+                           command=lambda: on_stop() if is_service_running() else on_start())
     restart_btn = tk.Button(control_frame, text="Restart", command=on_restart, width=8)
     refresh_btn = tk.Button(control_frame, text="Refresh", command=on_refresh, width=8)
-    for col, btn in enumerate((start_btn, stop_btn, restart_btn, refresh_btn), start=1):
+    for col, btn in enumerate((toggle_btn, restart_btn, refresh_btn), start=1):
         btn.grid(row=0, column=col, padx=2)
 
     include_obs_var = tk.BooleanVar(value=current["include_obs"].lower() == "yes")
@@ -448,7 +528,9 @@ def run_gui():
     tk.Button(frame, text="Save Settings", command=on_save, width=15).grid(
         row=frame.grid_size()[1], column=0, columnspan=2, pady=(12, 0))
 
-    reload_obs_tab = obs_tab.build_obs_tab(obs_page, lambda *a, **k: flash(*a, **k))
+    reload_obs_tab = obs_tab.build_obs_tab(obs_page, lambda *a, **k: flash(*a, **k),
+                                           add_scene=lambda: add_replay_scene(),
+                                           open_obs=lambda: open_obs())
 
     # ---- bottom buttons ----
     button_frame = tk.Frame(root)

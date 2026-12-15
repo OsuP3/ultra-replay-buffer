@@ -304,6 +304,45 @@ def websocket_status():
 # -------------------------------
 # Scenes
 # -------------------------------
+REPLAY_SCENE = "Replay Capture"
+GAME_SOURCE = "Replay - Game (any fullscreen)"
+DISPLAY_SOURCE = "Replay - Display"
+# Bottom to top: OBS puts each new source above the previous one. Game Capture is
+# transparent until a fullscreen game is hooked, so the display shows through until then.
+_REPLAY_SOURCES = (
+    (DISPLAY_SOURCE, "monitor_capture", {}),
+    (GAME_SOURCE, "game_capture", {"capture_mode": "any_fullscreen"}),
+)
+
+
+def create_replay_scene():
+    """Create the 'Replay Capture' scene in a running OBS and switch to it.
+    Returns True if created, False if it already existed. Raises ConnectionError/RuntimeError."""
+    ws = obs_ws.open_connection()
+    try:
+        scenes = {s["sceneName"] for s in obs_ws.call(ws, "GetSceneList").get("scenes", [])}
+        created = REPLAY_SCENE not in scenes
+        if created:
+            # Check everything first so a failure doesn't leave a half-built scene behind
+            kinds = set(obs_ws.call(ws, "GetInputKindList", {"unversioned": True}).get("inputKinds", []))
+            missing = [kind for _, kind, _ in _REPLAY_SOURCES if kind not in kinds]
+            if missing:
+                raise RuntimeError(f"this OBS has no {', '.join(missing)} source")
+            existing = {i["inputName"] for i in obs_ws.call(ws, "GetInputList").get("inputs", [])}
+
+            obs_ws.call(ws, "CreateScene", {"sceneName": REPLAY_SCENE})
+            for name, kind, settings in _REPLAY_SOURCES:
+                if name in existing:  # source names are global in OBS: reuse it
+                    obs_ws.call(ws, "CreateSceneItem", {"sceneName": REPLAY_SCENE, "sourceName": name})
+                else:
+                    obs_ws.call(ws, "CreateInput", {"sceneName": REPLAY_SCENE, "inputName": name, "inputKind": kind,
+                                                    "inputSettings": settings, "sceneItemEnabled": True})
+        obs_ws.call(ws, "SetCurrentProgramScene", {"sceneName": REPLAY_SCENE})
+        return created
+    finally:
+        ws.close()
+
+
 def get_obs_scenes():
     scenes_dir = os.path.join(OBS_CONFIG_DIR, "basic", "scenes")
     if not os.path.isdir(scenes_dir):

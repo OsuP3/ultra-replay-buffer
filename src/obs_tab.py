@@ -13,7 +13,7 @@ import obs_profile as op
 CTRL, SHIFT, ALT = 0x4, 0x1, 0x20000  # Tk event.state bits on Windows
 
 
-def build_obs_tab(parent, flash):
+def build_obs_tab(parent, flash, add_scene, open_obs):
     """Fill `parent` (a notebook page) with the OBS replay buffer editor"""
     parent.grid_columnconfigure(1, weight=1)
     state = {"loaded": None, "bindings": []}
@@ -47,14 +47,17 @@ def build_obs_tab(parent, flash):
 
     tk.Label(parent, fg="gray", justify="left", text=(
         "Click the shortcut box and press the keys you want.\n"
-        "Length and size can be changed while OBS is open. Changing the shortcut needs OBS closed.")
+        "Length and size can be changed while OBS is open. Changing the shortcut needs OBS closed.\n"
+        f"Add Replay Scene creates '{op.REPLAY_SCENE}': records your fullscreen game, or your screen when none is open.")
     ).grid(row=4, column=1, sticky="w", padx=(5, 0), pady=(4, 0))
 
     buttons = tk.Frame(parent)
     buttons.grid(row=5, column=0, columnspan=2, pady=(12, 0))
+    tk.Button(buttons, text="Open OBS", width=12, command=open_obs).pack(side=tk.LEFT, padx=5)
     tk.Button(buttons, text="Reload from OBS", width=15, command=lambda: load(announce=True)).pack(side=tk.LEFT, padx=5)
     save_btn = tk.Button(buttons, text="Save to OBS", width=15, command=lambda: save())
     save_btn.pack(side=tk.LEFT, padx=5)
+    tk.Button(buttons, text="Add Replay Scene", width=15, command=add_scene).pack(side=tk.LEFT, padx=5)
 
     # ---- shortcut capture ----
     def show_bindings():

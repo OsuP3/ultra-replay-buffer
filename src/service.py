@@ -16,6 +16,7 @@ from logging.handlers import RotatingFileHandler
 
 import common
 import shutdown_hook
+import toast
 from obs_ws import ObsWebSocket
 
 STOPPED = "OBS_WEBSOCKET_OUTPUT_STOPPED"
@@ -85,7 +86,12 @@ class Service:
     # OBS WebSocket
     # -------------------------------
     def on_obs_connect(self):
-        status = self.obs.request("GetReplayBufferStatus")
+        # Right after OBS starts it answers "not ready" for a few seconds; keep asking
+        for _ in range(30):
+            status = self.obs.request("GetReplayBufferStatus")
+            if status is not None or not self.obs.connected:
+                break
+            time.sleep(1)
         if status is None:
             return
         if status.get("outputActive"):
@@ -126,36 +132,16 @@ class Service:
     # -------------------------------
     # Tk-thread loops (toasts + refresh requests)
     # -------------------------------
-    def show_toast(self, file_path, duration_ms=5000):
-        toast = tk.Toplevel(self.root)
-        toast.overrideredirect(True)
-        toast.attributes("-topmost", True)
-        toast.attributes("-alpha", 0.9)
-
-        width, height = 250, 60
-        x = toast.winfo_screenwidth() - width - 10
-        y = toast.winfo_screenheight() - height - 40
-        toast.geometry(f"{width}x{height}+{x}+{y}")
-
-        def open_file(_event=None):
-            try:
-                os.startfile(file_path)
-            except OSError:
-                logger.exception("Failed to open file from toast")
-            toast.destroy()
-
-        frame = tk.Frame(toast, bg="#333333")
-        frame.pack(fill="both", expand=True)
-        label = tk.Label(frame, text=os.path.basename(file_path), bg="#333333", fg="white", font=("Segoe UI", 10))
-        label.pack(pady=10, padx=10)
-        for widget in (frame, label):
-            widget.bind("<Button-1>", open_file)
-        toast.after(duration_ms, toast.destroy)
+    def open_clip(self, file_path):
+        try:
+            common.open_file(file_path)
+        except OSError:
+            logger.exception("Failed to open file from toast")
 
     def poll_toasts(self):
         try:
             while True:
-                self.show_toast(self.toasts.get_nowait())
+                toast.show_toast(self.root, self.toasts.get_nowait(), self.open_clip)
         except queue.Empty:
             pass
         self.root.after(200, self.poll_toasts)

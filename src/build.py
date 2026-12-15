@@ -11,6 +11,8 @@ import subprocess
 import sys
 import os
 import shutil
+import glob
+import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))  # src/
 ROOT_DIR = os.path.dirname(SCRIPT_DIR)                   # project root
@@ -30,9 +32,23 @@ def install_pyinstaller():
 def clean():
     """Clean previous build artifacts"""
     for folder in [DIST_DIR, BUILD_DIR]:
-        if os.path.exists(folder):
-            print(f"Removing {folder}")
-            shutil.rmtree(folder)
+        # Leftovers from earlier builds whose files were in use at the time
+        for old in glob.glob(folder + ".old-*"):
+            shutil.rmtree(old, ignore_errors=True)
+        if not os.path.exists(folder):
+            continue
+        print(f"Removing {folder}")
+        # Windows won't delete files a running program has loaded (the app, or OBS if the app
+        # started it) but will let the folder be renamed. Move it aside first, so the new
+        # build always starts from an empty folder instead of a half-deleted one.
+        doomed = f"{folder}.old-{int(time.time())}"
+        try:
+            os.rename(folder, doomed)
+        except PermissionError:
+            sys.exit(f"\nCan't replace {folder}: it is in use. Close the app and build again.")
+        shutil.rmtree(doomed, ignore_errors=True)
+        if os.path.exists(doomed):
+            print(f"  Some files are still in use; {os.path.basename(doomed)} will be removed on a later build.")
     
     # Remove spec files from both src/ and root
     for search_dir in [SCRIPT_DIR, ROOT_DIR]:
@@ -70,7 +86,6 @@ def build():
     clean()
 
     notification_wav = os.path.join(ASSETS_DIR, "notification.wav")
-    settings_example = os.path.join(ROOT_DIR, "settings.example.txt")
     
     # Both exes are built in --onedir mode. --onefile unpacks itself into a
     # %TEMP%\_MEIxxxx folder on every launch and deletes it on exit; when
@@ -83,7 +98,6 @@ def build():
     print("\n=== Building Settings GUI ===")
     _build_onedir("OBS-Ultra-Replay-Buffer", "_internal_gui", [
         "--add-data", f"{notification_wav};.",
-        "--add-data", f"{settings_example};.",
         os.path.join(SCRIPT_DIR, "settings_gui.py"),
     ])
 
@@ -128,11 +142,12 @@ def build():
     print("\n" + "-"*50)
     print("DISTRIBUTION INSTRUCTIONS:")
     print("-"*50)
-    print("Zip the contents of the 'dist' folder.")
+    print("Build the installer:  ISCC installer\\installer.iss   (output in installer_output\\)")
+    print("Or zip the whole 'dist' folder (the _internal_* folders are required).")
     print("\nUsers should:")
-    print("  1. Extract to a folder")
-    print("  2. Double-click OBS-Ultra-Replay-Buffer.exe to configure")
-    print("  3. Click 'Start' or enable 'Run on Startup'")
+    print("  1. Install (or extract) and open OBS-Ultra-Replay-Buffer.exe")
+    print("  2. Accept Auto-Setup (turns on OBS's replay buffer and WebSocket server)")
+    print("  3. Click 'Start' and tick 'Run on Startup'")
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "clean":
